@@ -1,0 +1,7 @@
+{
+  "team": "Test-Team-Alpha",
+  "run_id": "run-001",
+  "author_type": "human",
+  "model": "GCN-Baseline",
+  "notes": "Testing the automated workflow"
+}

@@ -1,0 +1,124 @@
+name: Score Submission
+on:
+  pull_request_target:
+    branches:
+      - main
+    paths:
+      - "submissions/**"
+  workflow_dispatch:
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout Main Branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: true
+
+      - name: Fetch Submission from PR
+        run: |
+          git fetch origin pull/${{ github.event.pull_request.number }}/head:pr-branch
+          git checkout pr-branch -- submissions/
+          echo "Files loaded for scoring"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: |
+          pip install pandas scikit-learn
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+      - name: Enforce One Submission Per Participant
+        run: |
+          USER_NAME="${{ github.actor }}"
+          # Convert to lowercase to prevent "User1" vs "user1" bypass
+          USER_LOWER=$(echo "$USER_NAME" | tr '[:upper:]' '[:lower:]')
+          
+          if [ -f "leaderboard/leaderboard.csv" ]; then
+            # Search the first column (team) for the github username
+            # We assume for robustness that 'team' usually equals github handle
+            # or we check the whole file for the handle
+            if grep -iq "$USER_LOWER" leaderboard/leaderboard.csv; then
+              echo "errr: participant $USER_NAME has already submitted."
+              gh pr close ${{ github.event.pull_request.number }} \
+                --comment "error: you have already submitted. Only one submission is allowed per participant."
+              exit 1
+            fi
+          fi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Validate and Score
+        id: scoring
+        env:
+          HIDDEN_CSV_URL: ${{ secrets.HIDDEN_CSV }}
+        run: |
+          mkdir -p data/private
+          # Download hidden labels (same as before)
+          FILE_ID=$(echo $HIDDEN_CSV_URL | sed -n 's/.*d\/\([^\/]*\).*/\1/p' | sed 's/\/view?usp=sharing//')
+          if [ -z "$FILE_ID" ]; then FILE_ID=$HIDDEN_CSV_URL; fi
+          wget -q --no-check-certificate 'https://docs.google.com/uc?export=download&id='${FILE_ID} -O data/private/hidden_labels.csv
+          SUB_FILE=$(find submissions/inbox -name "predictions.csv" | head -n 1)
+          META_FILE=$(find submissions/inbox -name "metadata.json" | head -n 1)
+
+          if [ -z "$SUB_FILE" ] || [ -z "$META_FILE" ]; then
+            echo "Error: Missing predictions.csv or metadata.json in submissions/inbox/<team>/<run_id>/"
+            exit 1
+          fi
+          TEAM=$(python3 -c "import json; print(json.load(open('$META_FILE'))['team'])")
+          RUN_ID=$(python3 -c "import json; print(json.load(open('$META_FILE'))['run_id'])")
+          AUTHOR=$(python3 -c "import json; print(json.load(open('$META_FILE'))['author_type'])")
+          MODEL=$(python3 -c "import json; print(json.load(open('$META_FILE'))['model'])")
+          NOTES=$(python3 -c "import json; print(json.load(open('$META_FILE'))['notes'])")
+          python competition/validate_submission.py "$SUB_FILE" data/public/test_nodes.csv
+          SCORE_OUT=$(python competition/evaluate.py "$SUB_FILE" data/private/hidden_labels.csv)
+          SCORE=$(echo $SCORE_OUT | grep -oP 'SCORE=\K[0-9.]+' || echo "0.0")
+          echo "score=$SCORE" >> $GITHUB_OUTPUT
+          echo "team=$TEAM" >> $GITHUB_OUTPUT
+          echo "run_id=$RUN_ID" >> $GITHUB_OUTPUT
+          echo "author=$AUTHOR" >> $GITHUB_OUTPUT
+          echo "model=$MODEL" >> $GITHUB_OUTPUT
+          echo "notes=$NOTES" >> $GITHUB_OUTPUT
+      - name: Update Leaderboard
+        run: |
+          python competition/update_leaderboard.py \
+           "${{ github.actor }}" \
+            "${{ steps.scoring.outputs.run_id }}" \
+            "${{ steps.scoring.outputs.score }}" \
+            "${{ steps.scoring.outputs.author }}" \
+            "${{ steps.scoring.outputs.model }}" \
+            "${{ steps.scoring.outputs.notes }}"
+          python competition/render_leaderboard.py
+
+      - name: Commit and Push (Strict Secrecy)
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git rm -rf submissions/ --ignore-unmatch
+          mkdir -p submissions/
+          touch submissions/.gitkeep
+          git add submissions/.gitkeep
+          git add leaderboard/leaderboard.csv leaderboard/leaderboard.md docs/index.html
+          git reset HEAD submissions/*.csv || true
+
+          if ! git diff --staged --quiet; then
+            git commit -m "Leaderboard update for ${{ github.actor }}"
+            git push origin main
+          else
+            echo "No changes to leaderboard."
+          fi
+      - name: Close PR
+        if: always()
+        continue-on-error: true
+        run: |
+          gh pr close ${{ github.event.pull_request.number }} \
+            --comment "Score: ${{ steps.scoring.outputs.score }}"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
